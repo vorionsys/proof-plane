@@ -136,6 +136,24 @@ function rowToEvent(row: Record<string, unknown>): ProofEvent {
   };
 }
 
+/** Whether each event links to the one before it. */
+function isLinkedRun(events: ProofEvent[]): boolean {
+  return events.every((e, i) => i === 0 || e.previousHash === events[i - 1].eventHash);
+}
+
+/** The events as one unbroken line from the first event, or null if they do not form one. */
+function orderByLinks(events: ProofEvent[]): ProofEvent[] | null {
+  const byPrevious = new Map(events.map((e) => [e.previousHash, e]));
+  const line: ProofEvent[] = [];
+  let next = byPrevious.get(null);
+  while (next && line.length < events.length) {
+    line.push(next);
+    next = byPrevious.get(next.eventHash);
+  }
+  // Each event exactly once: a fork, gap or loop falls short of that
+  return new Set(line).size === events.length ? line : null;
+}
+
 /** Build WHERE clauses and params from a ProofEventFilter + EventQueryOptions. */
 function buildWhereClause(
   filter?: ProofEventFilter,
@@ -507,9 +525,45 @@ export class CockroachEventStore implements ProofEventStore {
     }));
   }
 
+  /**
+   * Events in chain order. seq picks the rows. Where it disagrees with the links
+   * (CockroachDB does not guarantee that SERIAL values follow insert order), the
+   * whole table is read and ordered by links. If the table is not one unbroken
+   * line, the rows come back in seq order, so verification still sees the break.
+   */
   async getChain(fromEventId?: string, limit?: number): Promise<ProofEvent[]> {
     await this.ensureSchema();
+    const bySeq = await this.selectBySeq(fromEventId, limit);
+    if (bySeq.length === 0 || (await this.isChainSlice(bySeq, fromEventId, limit))) {
+      return bySeq;
+    }
 
+    const all = fromEventId || limit ? await this.selectBySeq() : bySeq;
+    const line = orderByLinks(all);
+    if (!line) return bySeq;
+    const start = fromEventId ? line.findIndex((e) => e.eventId === fromEventId) : 0;
+    return line.slice(start, limit ? start + limit : undefined);
+  }
+
+  /** Whether rows picked by seq are already the part of the chain asked for. */
+  private async isChainSlice(
+    rows: ProofEvent[],
+    fromEventId?: string,
+    limit?: number,
+  ): Promise<boolean> {
+    if (!isLinkedRun(rows)) return false;
+    if (!fromEventId) return rows[0].previousHash === null;
+    if (rows[0].eventId !== fromEventId) return false;
+    if (rows.length === limit) return true;
+    // A shorter run must end at the head, or a follower numbered before the start is missing
+    const follower = await this.pool.query(
+      `SELECT 1 FROM ${TABLE} WHERE previous_hash = $1 LIMIT 1`,
+      [rows[rows.length - 1].eventHash],
+    );
+    return follower.rows.length === 0;
+  }
+
+  private async selectBySeq(fromEventId?: string, limit?: number): Promise<ProofEvent[]> {
     if (fromEventId) {
       // Get the seq of the starting event, then fetch from there
       const startResult = await this.pool.query(

@@ -371,6 +371,8 @@ describe('CockroachEventStore', () => {
       pool._query.mockResolvedValueOnce({ rows: [{ seq: 5 }] });
       // Second query: fetch chain from that seq
       pool._query.mockResolvedValueOnce({ rows: [eventToRow(event, 5)] });
+      // Third query: nothing follows the last event
+      pool._query.mockResolvedValueOnce({ rows: [] });
 
       const chain = await store.getChain(event.eventId, 10);
       expect(chain).toHaveLength(1);

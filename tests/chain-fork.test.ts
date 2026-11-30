@@ -9,7 +9,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import type { Pool } from 'pg';
-import { ProofEventType } from '@vorionsys/contracts';
+import { ProofEventType, type ProofEvent } from '@vorionsys/contracts';
 import {
   ProofPlane,
   ChainForkError,
@@ -172,6 +172,69 @@ describe('several writers on one database', () => {
     const next = await log(plane);
 
     expect(next.previousHash).toBe(head.event.eventHash);
+  });
+});
+
+describe('reading the chain back when seq disagrees with the links', () => {
+  let store: CockroachEventStore;
+  let plane: ProofPlane;
+  let events: ProofEvent[];
+
+  beforeEach(async () => {
+    store = createCockroachEventStore(poolFor(db));
+    [plane] = await signedPlanes(store, 1);
+    events = [];
+    for (let i = 0; i < 5; i++) events.push((await log(plane)).event);
+  });
+
+  /** Give the events, in chain order, these seq values, as skewed node clocks could. */
+  async function renumber(seqs: number[]) {
+    for (const [i, seq] of seqs.entries()) {
+      await db.query('UPDATE proof_events SET seq = $1 WHERE event_id = $2', [
+        seq,
+        events[i].eventId,
+      ]);
+    }
+  }
+
+  const ids = (list: ProofEvent[]) => list.map((e) => e.eventId);
+
+  it('verifies an honest chain', async () => {
+    await renumber([2, 1, 3, 5, 4]);
+
+    await expectOneSignedChain(plane, 5);
+  });
+
+  it('returns the whole chain in link order', async () => {
+    await renumber([5, 4, 3, 2, 1]);
+
+    expect(ids(await store.getChain())).toEqual(ids(events));
+  });
+
+  it('returns the first events of the chain for a limit', async () => {
+    await renumber([1, 4, 2, 3, 5]);
+
+    expect(ids(await store.getChain(undefined, 3))).toEqual(ids(events.slice(0, 3)));
+  });
+
+  it('returns the events that follow a starting event', async () => {
+    await renumber([1, 2, 4, 3, 5]);
+
+    expect(ids(await store.getChain(events[2].eventId))).toEqual(ids(events.slice(2)));
+    expect(ids(await store.getChain(events[2].eventId, 2))).toEqual(ids(events.slice(2, 4)));
+  });
+
+  it('finds followers that are all numbered before the starting event', async () => {
+    await renumber([1, 2, 5, 3, 4]);
+
+    expect(ids(await store.getChain(events[2].eventId))).toEqual(ids(events.slice(2)));
+  });
+
+  it('still reports a chain with a missing event as broken, dropping nothing', async () => {
+    await renumber([1, 2, 3, 5, 4]);
+    await db.query('DELETE FROM proof_events WHERE event_id = $1', [events[2].eventId]);
+
+    expect(await plane.verifyChain()).toMatchObject({ valid: false, totalEvents: 4 });
   });
 });
 
