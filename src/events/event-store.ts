@@ -95,6 +95,9 @@ export interface ProofEventStore {
   /**
    * Append an event to the store
    * Returns the stored event with recorded timestamp
+   *
+   * A store shared by several writers should reject an event whose
+   * previousHash another event already uses, with CHAIN_CONFLICT.
    */
   append(event: ProofEvent): Promise<ProofEvent>;
 
@@ -196,6 +199,8 @@ export enum EventStoreErrorCode {
   INVALID_EVENT = 'INVALID_EVENT',
   /** Chain integrity error */
   CHAIN_INTEGRITY = 'CHAIN_INTEGRITY',
+  /** Append lost a race for the chain head; nothing was written, so rebuild on the new head */
+  CHAIN_CONFLICT = 'CHAIN_CONFLICT',
   /** Storage error */
   STORAGE_ERROR = 'STORAGE_ERROR',
 }

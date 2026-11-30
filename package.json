@@ -86,6 +86,7 @@
   },
   "devDependencies": {
     "@changesets/cli": "^2.31.0",
+    "@electric-sql/pglite": "^0.6.1",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.5",
     "@types/pg": "^8.11.0",

@@ -60,6 +60,8 @@ export {
 export {
   CockroachEventStore,
   createCockroachEventStore,
+  ChainForkError,
+  type ChainFork,
   type CockroachEventStoreOptions,
 } from './events/cockroach-store.js';
 

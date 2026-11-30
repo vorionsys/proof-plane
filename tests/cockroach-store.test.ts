@@ -135,6 +135,34 @@ describe('CockroachEventStore', () => {
       }
     });
 
+    it.each([
+      ['the previous-hash index, by constraint name', {
+        code: '23505', constraint: 'uq_proof_events_previous_hash',
+      }],
+      ['the first-event index, by message only', {
+        code: '23505',
+        message: 'duplicate key value violates unique constraint "uq_proof_events_genesis"',
+      }],
+      ['a CockroachDB transaction retry error', { code: '40001' }],
+    ])('maps %s to CHAIN_CONFLICT', async (_name, fields) => {
+      pool._query.mockRejectedValueOnce(Object.assign(new Error('rejected'), fields));
+      pool._query.mockResolvedValueOnce({ rows: [] }); // event ID not stored yet
+
+      await expect(store.append(createEvent())).rejects.toMatchObject({
+        code: EventStoreErrorCode.CHAIN_CONFLICT,
+      });
+    });
+
+    it('leaves an ambiguous commit (40003) as STORAGE_ERROR, so it is not retried', async () => {
+      pool._query.mockRejectedValueOnce(
+        Object.assign(new Error('result is ambiguous'), { code: '40003' }),
+      );
+
+      await expect(store.append(createEvent())).rejects.toMatchObject({
+        code: EventStoreErrorCode.STORAGE_ERROR,
+      });
+    });
+
     it('maps generic pg errors to STORAGE_ERROR', async () => {
       const event = createEvent();
       pool._query.mockRejectedValueOnce(new Error('connection lost'));
