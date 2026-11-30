@@ -75,18 +75,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS ${GENESIS_INDEX}
 ON ${TABLE} ((previous_hash IS NULL)) WHERE previous_hash IS NULL
 `;
 
-// Serves HEAD_HASH_SQL when the unique index is absent or does not cover every row.
+// A row means the unique index is built and rejecting duplicates.
+const INDEX_IN_FORCE_SQL = `
+SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE i.indrelid = '${TABLE}'::regclass AND c.relname = $1
+  AND i.indisunique AND i.indisvalid
+`;
+
+// How long an append waits for another writer's index build before it is refused
+const INDEX_WAIT_MS = 60_000;
+
+// Serves the head queries when the unique index is absent or does not cover every row.
 const CREATE_LOOKUP_INDEX_SQL =
   `CREATE INDEX IF NOT EXISTS idx_proof_events_previous_hash ON ${TABLE} (previous_hash)`;
 
 // The head is the event that no other event links to. seq alone cannot tell:
 // CockroachDB does not guarantee that SERIAL values follow insert order.
-const HEAD_HASH_SQL = `
-SELECT e.event_hash FROM ${TABLE} e
+const headHashSql = (candidates: string) => `
+SELECT e.event_hash FROM ${candidates} AS e
 WHERE NOT EXISTS (SELECT 1 FROM ${TABLE} c WHERE c.previous_hash = e.event_hash)
 ORDER BY e.seq DESC
 LIMIT 1
 `;
+
+// seq is rarely far out, so the newest events are searched first. CockroachDB reads
+// only those for this query, but scans the whole table twice for the other one.
+// When the first finds an event, the second would pick the same one.
+const NEWEST_HEAD_HASH_SQL = headHashSql(
+  `(SELECT event_hash, seq FROM ${TABLE} ORDER BY seq DESC LIMIT 100)`,
+);
+const ANY_HEAD_HASH_SQL = headHashSql(TABLE);
 
 const FIND_FORKS_SQL = `
 SELECT previous_hash, array_agg(event_id ORDER BY seq) AS event_ids
@@ -257,9 +275,10 @@ export class CockroachEventStore implements ProofEventStore {
   private readonly autoMigrate: boolean;
   private readonly chainGuard: boolean;
   private readonly acknowledgedForks: Array<string | null>;
-  private schemaReady = false;
-  private guardReady = false;
-  private forkError?: ChainForkError;
+  /** The schema run, under way or done. Cleared if it fails. */
+  private schema?: Promise<void>;
+  /** The same for the chain guard, except that a fork report is kept. */
+  private guard?: Promise<void>;
 
   constructor(options: CockroachEventStoreOptions) {
     this.pool = options.pool;
@@ -276,11 +295,13 @@ export class CockroachEventStore implements ProofEventStore {
    */
   async migrate(): Promise<void> {
     await this.createSchema();
-    if (!this.chainGuard || this.guardReady) return;
-    // Remembered, so that each later append does not retry the index build
-    if (this.forkError) throw this.forkError;
-    await this.createChainGuard();
-    this.guardReady = true;
+    if (!this.chainGuard) return;
+    this.guard ??= this.createChainGuard().catch((err: unknown) => {
+      // Keeping the report spares each later append another index build
+      if (!(err instanceof ChainForkError)) this.guard = undefined;
+      throw err;
+    });
+    await this.guard;
   }
 
   /** List the places where the stored chain splits. Changes no events. */
@@ -293,13 +314,39 @@ export class CockroachEventStore implements ProofEventStore {
     }));
   }
 
-  private async createSchema(): Promise<void> {
-    if (this.schemaReady) return;
-    await this.pool.query(CREATE_TABLE_SQL);
+  /** Concurrent callers share one run. */
+  private createSchema(): Promise<void> {
+    this.schema ??= this.runSchema().catch((err: unknown) => {
+      this.schema = undefined;
+      throw err;
+    });
+    return this.schema;
+  }
+
+  private async runSchema(): Promise<void> {
+    await this.changeSchema(CREATE_TABLE_SQL);
     if (!this.chainGuard || this.acknowledgedForks.length > 0) {
-      await this.pool.query(CREATE_LOOKUP_INDEX_SQL);
+      await this.changeSchema(CREATE_LOOKUP_INDEX_SQL);
     }
-    this.schemaReady = true;
+  }
+
+  /**
+   * Run idempotent DDL. CockroachDB aborts a schema change that races another
+   * writer's (SQLSTATE 40001) and expects the client to try again.
+   */
+  private async changeSchema(sql: string): Promise<void> {
+    const maxAttempts = 10;
+
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.pool.query(sql);
+        return;
+      } catch (err) {
+        if ((err as { code?: string }).code !== '40001' || attempt === maxAttempts) throw err;
+        const delayMs = Math.random() * Math.min(50 * 2 ** attempt, 2000);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
   }
 
   private async createChainGuard(): Promise<void> {
@@ -319,19 +366,43 @@ export class CockroachEventStore implements ProofEventStore {
 
     try {
       // One statement per query: CockroachDB advises against batching schema changes
-      await this.pool.query(
+      await this.createUniqueIndex(
+        PREVIOUS_HASH_INDEX,
         `CREATE UNIQUE INDEX IF NOT EXISTS ${PREVIOUS_HASH_INDEX} ` +
         `ON ${TABLE} (previous_hash) ${except}`,
       );
       if (!accepted.includes(null)) {
-        await this.pool.query(CREATE_GENESIS_INDEX_SQL);
+        await this.createUniqueIndex(GENESIS_INDEX, CREATE_GENESIS_INDEX_SQL);
       }
     } catch (err) {
       const forks = (await this.findChainForks())
         .filter((fork) => !accepted.includes(fork.previousHash));
       if (forks.length === 0) throw err;
-      this.forkError = new ChainForkError(forks);
-      throw this.forkError;
+      throw new ChainForkError(forks);
+    }
+  }
+
+  /**
+   * Create a unique index and return only once it is enforced. On CockroachDB,
+   * IF NOT EXISTS returns while another writer is still building the index, which
+   * then rejects nothing. Running it again each time also brings out the error if
+   * that build fails.
+   */
+  private async createUniqueIndex(name: string, sql: string): Promise<void> {
+    const deadline = Date.now() + INDEX_WAIT_MS;
+
+    for (;;) {
+      await this.changeSchema(sql);
+      const inForce = await this.pool.query(INDEX_IN_FORCE_SQL, [name]);
+      if (inForce.rows.length > 0) return;
+      if (Date.now() >= deadline) {
+        throw new EventStoreError(
+          `Unique index ${name} is still not in force after ${INDEX_WAIT_MS / 1000} s, ` +
+          'so appends are refused. A later append checks again.',
+          EventStoreErrorCode.STORAGE_ERROR,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 250));
     }
   }
 
@@ -418,7 +489,10 @@ export class CockroachEventStore implements ProofEventStore {
 
   async getLatestHash(): Promise<string | null> {
     await this.ensureSchema();
-    const result = await this.pool.query(HEAD_HASH_SQL);
+    let result = await this.pool.query(NEWEST_HEAD_HASH_SQL);
+    if (result.rows.length === 0) {
+      result = await this.pool.query(ANY_HEAD_HASH_SQL);
+    }
     return result.rows.length > 0 ? (result.rows[0].event_hash as string) : null;
   }
 

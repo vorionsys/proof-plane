@@ -257,7 +257,7 @@ export class ProofEventEmitter {
    * on the new head.
    */
   private async createOnCurrentHead(request: LogProofEventRequest): Promise<EmitResult> {
-    const maxAttempts = 10;
+    const maxAttempts = 30;
 
     for (let attempt = 1; ; attempt++) {
       try {
@@ -266,8 +266,9 @@ export class ProofEventEmitter {
         const lostHead =
           error instanceof EventStoreError && error.code === EventStoreErrorCode.CHAIN_CONFLICT;
         if (!lostHead || attempt === maxAttempts) throw error;
-        // Random, growing wait (at most 200 ms) so competing writers spread out
-        const delayMs = Math.random() * Math.min(5 * 2 ** attempt, 200);
+        // Random, growing wait (at most 1 s, about 23 s over all attempts) so
+        // competing writers spread out
+        const delayMs = Math.random() * Math.min(5 * 2 ** attempt, 1000);
         await new Promise((r) => setTimeout(r, delayMs));
       }
     }

@@ -48,6 +48,15 @@ function log(plane: ProofPlane, action = 'read') {
   });
 }
 
+/** Have two writers link to the same head, as they can on an unguarded store. */
+async function logOnSameHead(store: CockroachEventStore, a: ProofPlane, b: ProofPlane) {
+  const head = await store.getLatestHash();
+  const read = vi.spyOn(store, 'getLatestHash');
+  read.mockResolvedValueOnce(head).mockResolvedValueOnce(head);
+  await Promise.all([log(a), log(b)]);
+  read.mockRestore();
+}
+
 async function expectOneSignedChain(plane: ProofPlane, length: number) {
   const result = await plane.verifyChainAndSignatures();
   expect(result.chain).toMatchObject({ valid: true, totalEvents: length });
@@ -101,6 +110,23 @@ describe('several writers on one database', () => {
     await Promise.all(planes.flatMap((p) => [log(p, 'first'), log(p, 'second'), log(p, 'third')]));
 
     await expectOneSignedChain(planes[0], 24);
+  });
+
+  it('keeps one chain when sixteen separate stores start on an empty database', async () => {
+    // As separate processes would: each store creates the schema and guard itself
+    const planes = await Promise.all(
+      Array.from({ length: 16 }, async () => {
+        const [plane] = await signedPlanes(createCockroachEventStore(db.pool), 1);
+        return plane;
+      }),
+    );
+
+    const results = await Promise.allSettled(planes.map((p) => log(p)));
+
+    expect(await store.findChainForks()).toEqual([]);
+    const stored = results.filter((r) => r.status === 'fulfilled').length;
+    expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+    expect((await planes[0].verifyChain())).toMatchObject({ valid: true, totalEvents: stored });
   });
 
   it('notifies listeners once per stored event, however many attempts it took', async () => {
@@ -159,6 +185,20 @@ describe('several writers on one database', () => {
     const next = await log(plane);
 
     expect(next.previousHash).toBe(head.event.eventHash);
+  });
+
+  it('finds the head even when many events are numbered after it', async () => {
+    await store.count(); // creates the table
+    await db.query(
+      `INSERT INTO proof_events
+         (event_id, event_type, correlation_id, payload, previous_hash, event_hash, occurred_at)
+       SELECT 'e' || i::TEXT, 'intent_received', 'c', '{}'::JSONB,
+              CASE WHEN i = 1 THEN NULL ELSE 'h' || (i - 1)::TEXT END, 'h' || i::TEXT, now()
+       FROM generate_series(1, 150) AS i`,
+    );
+    await db.query("UPDATE proof_events SET seq = 0 WHERE event_id = 'e150'");
+
+    expect(await store.getLatestHash()).toBe('h150');
   });
 });
 
@@ -230,8 +270,8 @@ describe('a database that already holds forks', () => {
   async function forkedDatabase() {
     const unguarded = createCockroachEventStore(db.pool, { chainGuard: false });
     const [a, b] = await signedPlanes(unguarded, 2);
-    await Promise.all([log(a), log(b)]);
-    await Promise.all([log(a), log(b)]);
+    await logOnSameHead(unguarded, a, b);
+    await logOnSameHead(unguarded, a, b);
     return unguarded;
   }
 
@@ -293,7 +333,7 @@ describe('a database that already holds forks', () => {
   it('reports a forked first event when nothing else forks', async () => {
     const unguarded = createCockroachEventStore(db.pool, { chainGuard: false });
     const [a, b] = await signedPlanes(unguarded, 2);
-    await Promise.all([log(a), log(b)]);
+    await logOnSameHead(unguarded, a, b);
 
     const report = await reportFrom(createCockroachEventStore(db.pool));
 
@@ -369,7 +409,7 @@ describe('emitter retry', () => {
     },
   };
 
-  it('gives up after ten chain conflicts', async () => {
+  it('gives up after thirty chain conflicts', async () => {
     const { store, append } = storeThatRejects(EventStoreErrorCode.CHAIN_CONFLICT);
     // No backoff wait
     const random = vi.spyOn(Math, 'random').mockReturnValue(0);
@@ -378,7 +418,7 @@ describe('emitter retry', () => {
       code: EventStoreErrorCode.CHAIN_CONFLICT,
     });
 
-    expect(append).toHaveBeenCalledTimes(10);
+    expect(append).toHaveBeenCalledTimes(30);
     random.mockRestore();
   });
 

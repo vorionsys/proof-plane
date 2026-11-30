@@ -227,8 +227,27 @@ describe('CockroachEventStore', () => {
     });
 
     it('returns null on empty store', async () => {
-      pool._query.mockResolvedValueOnce({ rows: [] });
+      pool._query.mockResolvedValue({ rows: [] });
       expect(await store.getLatestHash()).toBeNull();
+    });
+
+    // A search of the whole table costs two full scans on CockroachDB
+    it('looks only at the newest events when the head is among them', async () => {
+      pool._query.mockResolvedValue({ rows: [{ event_hash: 'abc123' }] });
+
+      await store.getLatestHash();
+
+      expect(pool._query).toHaveBeenCalledTimes(1);
+      expect(pool._query.mock.calls[0][0]).toContain('ORDER BY seq DESC LIMIT 100');
+    });
+
+    it('searches the whole table when the newest events hold no head', async () => {
+      pool._query
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [{ event_hash: 'old-head' }] });
+
+      expect(await store.getLatestHash()).toBe('old-head');
+      expect(pool._query.mock.calls[1][0]).not.toContain('LIMIT 100');
     });
   });
 
@@ -481,11 +500,12 @@ describe('CockroachEventStore', () => {
   // ── Migration ──────────────────────────────────────────────────────────
 
   describe('migrate', () => {
+    /** Answer the index check with "in force" and everything else with no rows. */
+    const migrated = async (sql: string) => ({ rows: sql.includes('pg_index') ? [{}] : [] });
+
     it('creates table and indexes (idempotent)', async () => {
       const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool);
-      pool._query
-        .mockResolvedValueOnce({ rows: [] })  // CREATE TABLE
-        .mockResolvedValueOnce({ rows: [] }); // first operation
+      pool._query.mockImplementation(migrated);
 
       await autoStore.migrate();
       const [sql] = pool._query.mock.calls[0];
@@ -493,11 +513,45 @@ describe('CockroachEventStore', () => {
       expect(sql).toContain('idx_proof_events_correlation');
     });
 
+    const restart = () =>
+      Object.assign(new Error('restart transaction'), { code: '40001' });
+    const schemaRuns = () =>
+      pool._query.mock.calls.filter(([sql]: [string]) => sql.includes('CREATE TABLE')).length;
+
+    it('shares one schema run between concurrent callers', async () => {
+      const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool);
+      pool._query.mockResolvedValue({ rows: [] });
+
+      await Promise.all([autoStore.getLatestHash(), autoStore.getLatestHash()]);
+
+      expect(schemaRuns()).toBe(1);
+    });
+
+    it('retries a schema change that CockroachDB asks to restart', async () => {
+      const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool);
+      pool._query.mockImplementation(migrated).mockRejectedValueOnce(restart());
+
+      await autoStore.migrate();
+
+      expect(schemaRuns()).toBe(2);
+    });
+
+    it('runs the schema again after a failure', async () => {
+      const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool);
+      pool._query.mockImplementation(migrated)
+        .mockRejectedValueOnce(new Error('connection lost'));
+
+      await expect(autoStore.migrate()).rejects.toThrow('connection lost');
+      await autoStore.migrate();
+
+      expect(schemaRuns()).toBe(2);
+    });
+
     it('only runs migration once', async () => {
       const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool, {
         autoMigrate: false,
       });
-      pool._query.mockResolvedValue({ rows: [] });
+      pool._query.mockImplementation(migrated);
 
       await autoStore.migrate();
       await autoStore.migrate();
@@ -506,6 +560,55 @@ describe('CockroachEventStore', () => {
         ([sql]: [string]) => typeof sql === 'string' && sql.includes('CREATE TABLE'),
       );
       expect(createCalls).toHaveLength(1);
+    });
+
+    /** What each query did, leaving out the table setup. */
+    const steps = () =>
+      pool._query.mock.calls
+        .map(([sql]: [string]) => {
+          if (sql.includes('pg_index')) return 'check';
+          if (sql.includes('INSERT')) return 'insert';
+          return sql.match(/CREATE UNIQUE INDEX IF NOT EXISTS (\w+)/)?.[1];
+        })
+        .filter(Boolean);
+
+    it('appends only once each guard index is enforced', async () => {
+      const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool);
+      const event = createEvent();
+      let checks = 0;
+      pool._query.mockImplementation(async (sql: string) => {
+        // The first look finds another writer's index still being built
+        if (sql.includes('pg_index')) return { rows: ++checks === 1 ? [] : [{}] };
+        return { rows: sql.includes('INSERT') ? [eventToRow(event)] : [] };
+      });
+
+      await autoStore.append(event);
+
+      expect(steps()).toEqual([
+        'uq_proof_events_previous_hash', 'check',
+        'uq_proof_events_previous_hash', 'check',
+        'uq_proof_events_genesis', 'check',
+        'insert',
+      ]);
+    });
+
+    it('refuses to append while a guard index stays unenforced', async () => {
+      vi.useFakeTimers();
+      try {
+        const autoStore = createCockroachEventStore(pool as unknown as import('pg').Pool);
+        pool._query.mockResolvedValue({ rows: [] });
+
+        const refused = expect(autoStore.append(createEvent())).rejects.toMatchObject({
+          code: EventStoreErrorCode.STORAGE_ERROR,
+          message: expect.stringContaining('uq_proof_events_previous_hash'),
+        });
+        await vi.advanceTimersByTimeAsync(61_000);
+        await refused;
+
+        expect(steps()).not.toContain('insert');
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
