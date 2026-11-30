@@ -1,14 +1,13 @@
 /**
  * Chain fork tests — several writers sharing one database.
  *
- * Runs CockroachEventStore against pglite (in-process Postgres). pglite is not
- * CockroachDB: these tests cover the SQL, the unique-index behaviour and the
+ * Runs CockroachEventStore against pglite (in-process Postgres) by default. pglite
+ * is not CockroachDB: it covers the SQL, the unique-index behaviour and the
  * emitter retry, not CockroachDB's isolation, schema changes or SERIAL values.
+ * See helpers/test-database.ts to run these against a real server.
  */
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
-import { PGlite } from '@electric-sql/pglite';
-import type { Pool } from 'pg';
 import { ProofEventType, type ProofEvent } from '@vorionsys/contracts';
 import {
   ProofPlane,
@@ -22,20 +21,9 @@ import {
   generateSigningKeyPair,
   type CockroachEventStore,
 } from '../src/index.js';
+import { openTestDatabase, type TestDatabase } from './helpers/test-database.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-
-/** The part of pg.Pool the store uses, backed by pglite. */
-function poolFor(db: PGlite): Pool {
-  return {
-    async query(sql: string, params?: unknown[]) {
-      if (params && params.length > 0) return db.query(sql, params);
-      // pg runs a query without parameters as a script, which may hold several statements
-      const results = await db.exec(sql);
-      return results[results.length - 1];
-    },
-  } as unknown as Pool;
-}
 
 async function signedPlanes(store: CockroachEventStore, count: number): Promise<ProofPlane[]> {
   const key = await generateSigningKeyPair('writer');
@@ -69,15 +57,14 @@ async function expectOneSignedChain(plane: ProofPlane, length: number) {
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 // One database for the file, because starting pglite is slow
-let db: PGlite;
+let db: TestDatabase;
 
 beforeAll(async () => {
-  db = new PGlite();
-  await db.waitReady;
+  db = await openTestDatabase();
 }, 60_000);
 
 beforeEach(async () => {
-  await db.exec('DROP TABLE IF EXISTS proof_events');
+  await db.query('DROP TABLE IF EXISTS proof_events');
 });
 
 afterAll(async () => {
@@ -88,7 +75,7 @@ describe('several writers on one database', () => {
   let store: CockroachEventStore;
 
   beforeEach(() => {
-    store = createCockroachEventStore(poolFor(db));
+    store = createCockroachEventStore(db.pool);
   });
 
   it('chains concurrent first events from two ProofPlane instances', async () => {
@@ -181,7 +168,7 @@ describe('reading the chain back when seq disagrees with the links', () => {
   let events: ProofEvent[];
 
   beforeEach(async () => {
-    store = createCockroachEventStore(poolFor(db));
+    store = createCockroachEventStore(db.pool);
     [plane] = await signedPlanes(store, 1);
     events = [];
     for (let i = 0; i < 5; i++) events.push((await log(plane)).event);
@@ -241,7 +228,7 @@ describe('reading the chain back when seq disagrees with the links', () => {
 describe('a database that already holds forks', () => {
   /** Fork the chain the way two unguarded writers would: at the start and after it. */
   async function forkedDatabase() {
-    const unguarded = createCockroachEventStore(poolFor(db), { chainGuard: false });
+    const unguarded = createCockroachEventStore(db.pool, { chainGuard: false });
     const [a, b] = await signedPlanes(unguarded, 2);
     await Promise.all([log(a), log(b)]);
     await Promise.all([log(a), log(b)]);
@@ -277,7 +264,7 @@ describe('a database that already holds forks', () => {
   it('reports every fork and changes no rows', async () => {
     await forkedDatabase();
     const before = await allRows();
-    const store = createCockroachEventStore(poolFor(db));
+    const store = createCockroachEventStore(db.pool);
 
     const report = await reportFrom(store);
 
@@ -293,7 +280,7 @@ describe('a database that already holds forks', () => {
 
   it('refuses appends with that report but still serves reads', async () => {
     await forkedDatabase();
-    const store = createCockroachEventStore(poolFor(db));
+    const store = createCockroachEventStore(db.pool);
     const [plane] = await signedPlanes(store, 1);
 
     await expect(log(plane)).rejects.toBeInstanceOf(ChainForkError);
@@ -304,11 +291,11 @@ describe('a database that already holds forks', () => {
   });
 
   it('reports a forked first event when nothing else forks', async () => {
-    const unguarded = createCockroachEventStore(poolFor(db), { chainGuard: false });
+    const unguarded = createCockroachEventStore(db.pool, { chainGuard: false });
     const [a, b] = await signedPlanes(unguarded, 2);
     await Promise.all([log(a), log(b)]);
 
-    const report = await reportFrom(createCockroachEventStore(poolFor(db)));
+    const report = await reportFrom(createCockroachEventStore(db.pool));
 
     expect(report.forks).toEqual([{ previousHash: null, eventIds: expect.any(Array) }]);
   });
@@ -316,8 +303,8 @@ describe('a database that already holds forks', () => {
   it('guards new events once the forks are acknowledged, keeping history', async () => {
     await forkedDatabase();
     const before = await allRows();
-    const { forks } = await reportFrom(createCockroachEventStore(poolFor(db)));
-    const store = createCockroachEventStore(poolFor(db), {
+    const { forks } = await reportFrom(createCockroachEventStore(db.pool));
+    const store = createCockroachEventStore(db.pool, {
       acknowledgedForks: forks.map((f) => f.previousHash),
     });
     const planes = await signedPlanes(store, 3);
@@ -341,7 +328,7 @@ describe('a database that already holds forks', () => {
 
   it('reports only the forks that are not acknowledged', async () => {
     await forkedDatabase();
-    const store = createCockroachEventStore(poolFor(db), { acknowledgedForks: [null] });
+    const store = createCockroachEventStore(db.pool, { acknowledgedForks: [null] });
 
     const report = await reportFrom(store);
 
@@ -350,7 +337,7 @@ describe('a database that already holds forks', () => {
   });
 
   it('rejects an acknowledged value that cannot be a hash', async () => {
-    const store = createCockroachEventStore(poolFor(db), {
+    const store = createCockroachEventStore(db.pool, {
       acknowledgedForks: ["x') OR true --"],
     });
 

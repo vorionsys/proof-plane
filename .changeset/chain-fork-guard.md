@@ -16,4 +16,4 @@ Before upgrading:
 - With `autoMigrate: false`, create the two indexes yourself, under those names.
 - Upgrade every writer. An older writer that loses the race gets a `DUPLICATE_EVENT` error and does not retry.
 
-Not covered: `getLatest()`, `query()` and `getSummaries()` still order by `seq`. `InMemoryEventStore`, `KafkaEventStore` and `ClickHouseEventStore` have no chain guard.
+Not covered: `getLatest()`, `query()` and `getSummaries()` still order by `seq`. `InMemoryEventStore`, `KafkaEventStore` and `ClickHouseEventStore` have no chain guard. `KafkaEventStore` forks even with a single writer when its read store lags behind the producer.
