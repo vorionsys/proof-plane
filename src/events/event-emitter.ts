@@ -245,9 +245,32 @@ export class ProofEventEmitter {
 
     try {
       await previousLock;
-      return await this.createAndStoreEvent(request);
+      return await this.createOnCurrentHead(request);
     } finally {
       resolve!();
+    }
+  }
+
+  /**
+   * emitLock covers this process only. When another writer takes the chain head
+   * first, the store rejects the append and the event is rebuilt, and re-signed,
+   * on the new head.
+   */
+  private async createOnCurrentHead(request: LogProofEventRequest): Promise<EmitResult> {
+    const maxAttempts = 30;
+
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.createAndStoreEvent(request);
+      } catch (error) {
+        const lostHead =
+          error instanceof EventStoreError && error.code === EventStoreErrorCode.CHAIN_CONFLICT;
+        if (!lostHead || attempt === maxAttempts) throw error;
+        // Random, growing wait (at most 1 s, about 23 s over all attempts) so
+        // competing writers spread out
+        const delayMs = Math.random() * Math.min(5 * 2 ** attempt, 1000);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
     }
   }
 
