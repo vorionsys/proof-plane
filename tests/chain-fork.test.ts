@@ -25,8 +25,12 @@ import { openTestDatabase, type TestDatabase } from './helpers/test-database.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-async function signedPlanes(store: CockroachEventStore, count: number): Promise<ProofPlane[]> {
-  const key = await generateSigningKeyPair('writer');
+async function signedPlanes(
+  store: CockroachEventStore,
+  count: number,
+  key?: Awaited<ReturnType<typeof generateSigningKeyPair>>,
+): Promise<ProofPlane[]> {
+  key ??= await generateSigningKeyPair('writer');
   const signingService = createSigningService({
     serviceId: 'writer',
     privateKey: key.privateKey,
@@ -113,10 +117,13 @@ describe('several writers on one database', () => {
   });
 
   it('keeps one chain when sixteen separate stores start on an empty database', async () => {
-    // As separate processes would: each store creates the schema and guard itself
+    // As separate processes would: each store creates the schema and guard itself.
+    // They share one signing key, as instances of one service would; verifyChain
+    // checks signatures against that key.
+    const key = await generateSigningKeyPair('writer');
     const planes = await Promise.all(
       Array.from({ length: 16 }, async () => {
-        const [plane] = await signedPlanes(createCockroachEventStore(db.pool), 1);
+        const [plane] = await signedPlanes(createCockroachEventStore(db.pool), 1, key);
         return plane;
       }),
     );
